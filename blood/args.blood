@@ -1,0 +1,175 @@
+/// The command line: what was asked for, and what to say when it doesn't parse.
+///
+/// This is written by hand rather than with `@derive(cli.Command)` because the interface has to
+/// match the Rust version's (clap): `help` is a subcommand while `--help` is refused, and
+/// `--add-repo` takes an optional value from the next word.
+namespace git_where
+
+@derive(Eq, Show)
+pub enum Action {
+    AddRepo { path: str },
+    RemoveRepo { path: str },
+    ListRepos,
+    Checkout { branch: str, create: bool },
+    Path { query: Option<str> },
+    Dir { query: Option<str> },
+    Repo { query: Option<str> },
+    Env,
+    Help { text: str },
+    Nothing,
+}
+
+/// A command line that doesn't parse. `usage` is the synopsis to print under the message.
+@derive(Eq, Show)
+pub struct BadUsage { message: str, usage: str }
+
+priv const USAGE: str = "git-where [OPTIONS] [COMMAND]"
+
+priv struct RootFlags {
+    add: Option<str> = .None,
+    remove: Option<str> = .None,
+    list: bool = false,
+}
+
+pub fn parse_args(args: Vec<str>) -> Action fails { BadUsage } {
+    let flags = RootFlags {}
+    let i: u64 = 0
+    while i < args.len() {
+        let word = args[i].clone()
+        i += 1
+        if word == "--" {
+            if i < args.len() { fail unexpected(args[i], USAGE) }
+        } else if word == "--list-repos" {
+            if flags.list { fail repeated("--list-repos", USAGE) }
+            flags.list = true
+        } else if word.starts_with("--list-repos=") {
+            fail no_value(word, "--list-repos", USAGE)
+        } else if word == "--add-repo" || word.starts_with("--add-repo=") {
+            if flags.add.is_some() { fail repeated("--add-repo [<PATH>]", USAGE) }
+            flags.add = .Some(flag_path(word, "--add-repo", args, mut i))
+        } else if word == "--remove-repo" || word.starts_with("--remove-repo=") {
+            if flags.remove.is_some() { fail repeated("--remove-repo [<PATH>]", USAGE) }
+            flags.remove = .Some(flag_path(word, "--remove-repo", args, mut i))
+        } else if is_flag(word) {
+            fail unexpected(word, USAGE)
+        } else {
+            let action = parse_subcommand(word, args, i)?
+            return with_flags(move flags, move action)
+        }
+    }
+    with_flags(move flags, .Nothing)
+}
+
+/// Repo-management flags win over a subcommand, but only once the whole line has parsed.
+/// `help` prints as soon as it is read, so it wins over them.
+priv fn with_flags(move flags: RootFlags, move action: Action) -> Action {
+    if action is .Help { .. } { return action }
+    let RootFlags { add, remove, list } = move flags
+    if move add is .Some(path) { return .AddRepo { path } }
+    if move remove is .Some(path) { return .RemoveRepo { path } }
+    if list { .ListRepos } else { action }
+}
+
+/// The value of an optional-value flag: after `=`, or the next word unless that is a flag too.
+/// Empty means the current repo.
+priv fn flag_path(word: str, name: str, args: Vec<str>, mut i: u64) -> str {
+    if word.len() > name.len() { return word[name.len() + 1..word.len()].clone() }
+    if i < args.len() && !is_flag(args[i]) {
+        let path = args[i].clone()
+        i += 1
+        return path
+    }
+    ""
+}
+
+priv fn parse_subcommand(name: str, args: Vec<str>, from: u64) -> Action fails { BadUsage } {
+    match name {
+        "checkout" => {
+            let usage = "git-where checkout [OPTIONS] <BRANCH>"
+            let (words, create) = operands(args, from, 1, true, usage)?
+            let .Some(branch) = words.get_cloned(0) else {
+                fail BadUsage {
+                    message: "the following required arguments were not provided:\n  <BRANCH>",
+                    usage,
+                }
+            }
+            .Checkout { branch, create }
+        },
+        "path" => .Path { query: optional_query(args, from, "git-where path [QUERY]")? },
+        "dir" => .Dir { query: optional_query(args, from, "git-where dir [QUERY]")? },
+        "repo" => .Repo { query: optional_query(args, from, "git-where repo [QUERY]")? },
+        "env" => {
+            let _ = operands(args, from, 0, false, "git-where env")?
+            .Env
+        },
+        "help" => .Help { text: help_for(args, from)? },
+        _ => fail unknown_subcommand(name, USAGE),
+    }
+}
+
+priv fn optional_query(args: Vec<str>, from: u64, usage: str) -> Option<str> fails { BadUsage } {
+    let (words, _) = operands(args, from, 1, false, usage)?
+    words.get_cloned(0)
+}
+
+/// Reads a subcommand's words: at most `max` positionals, plus `--create` where it's allowed.
+priv fn operands(args: Vec<str>, from: u64, max: u64, takes_create: bool, usage: str) -> (Vec<str>, bool) fails { BadUsage } {
+    let words: Vec<str> = []
+    let create = false
+    let only_words = false
+    for i in from..args.len() {
+        let word = args[i].clone()
+        if !only_words && word == "--" {
+            only_words = true
+        } else if !only_words && takes_create && word == "--create" {
+            if create { fail repeated("--create", usage) }
+            create = true
+        } else if !only_words && takes_create && word.starts_with("--create=") {
+            fail no_value(word, "--create", usage)
+        } else if (!only_words && is_flag(word)) || words.len() == max {
+            fail unexpected(word, usage)
+        } else {
+            words.push(move word)
+        }
+    }
+    (words, create)
+}
+
+/// A lone `-` is an ordinary word.
+priv fn is_flag(word: str) -> bool { word.starts_with("-") && word != "-" }
+
+priv fn unexpected(word: str, usage: str) -> BadUsage {
+    BadUsage { message: "unexpected argument '$word' found", usage: usage.clone() }
+}
+
+priv fn repeated(flag: str, usage: str) -> BadUsage {
+    BadUsage { message: "the argument '$flag' cannot be used multiple times", usage: usage.clone() }
+}
+
+priv fn no_value(word: str, flag: str, usage: str) -> BadUsage {
+    let value: view str = word[flag.len() + 1..word.len()]
+    BadUsage {
+        message: "unexpected value '$value' for '$flag' found; no more were expected",
+        usage: usage.clone(),
+    }
+}
+
+priv fn unknown_subcommand(name: str, usage: str) -> BadUsage {
+    BadUsage { message: "unrecognized subcommand '$name'", usage: usage.clone() }
+}
+
+priv fn help_for(args: Vec<str>, from: u64) -> str fails { BadUsage } {
+    if from >= args.len() { return HELP }
+    let topic = args[from].clone()
+    let (text, usage): (str, str) = match topic {
+        "checkout" => (HELP_CHECKOUT, "git-where checkout [OPTIONS] <BRANCH>"),
+        "path" => (HELP_PATH, "git-where path [QUERY]"),
+        "dir" => (HELP_DIR, "git-where dir [QUERY]"),
+        "repo" => (HELP_REPO, "git-where repo [QUERY]"),
+        "env" => (HELP_ENV, "git-where env"),
+        "help" => (HELP_HELP, "git-where help [COMMAND]..."),
+        _ => fail unknown_subcommand(topic, USAGE),
+    }
+    if from + 1 < args.len() { fail unknown_subcommand(args[from + 1], usage) }
+    text
+}

@@ -42,6 +42,8 @@ cargo install git-where
 cargo install --path .
 ```
 
+There is also an experimental port to the Blood language in [`blood/`](blood/README.md).
+
 Git automatically discovers `git-where` as `git where` (no registration needed — git searches `PATH` for `git-<subcommand>` executables).
 
 > **Note:** Use `git where help` for help (not `--help`). Git intercepts `--help` on extensions and tries to open a man page, which we don't ship. `help` is a subcommand that git passes through.

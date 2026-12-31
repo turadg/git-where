@@ -1,0 +1,76 @@
+/// Frecency state: how often and how recently each path was chosen.
+///
+/// The file is the one the Rust version writes, `{"entries":{"/path":[count,unix_seconds]}}`, so
+/// the two can share it.
+namespace git_where
+
+@derive(Copy, Eq, Show)
+pub struct Score { count: u64 = 0, last_used: u64 = 0 }
+
+/// `std.Json` has no tuples, so a score is read and written as a two-element array.
+@derive(std.Json)
+priv struct HistoryFile { entries: Map<str, Vec<u64>> }
+
+pub fn decode_history(text: str) -> Map<str, Score> {
+    let scores: Map<str, Score> = Map.new()
+    let file = std.json.decode<HistoryFile>(text) catch { std.json.Bad { .. } => return scores }
+    for (path, pair) in file.entries.entries() {
+        // One malformed entry discards the file, as in the Rust version.
+        if pair.len() != 2 { return Map.new() }
+        scores.insert(path.clone(), Score { count: pair[0], last_used: pair[1] })
+    }
+    scores
+}
+
+pub fn encode_history(scores: Map<str, Score>) -> str {
+    let entries: Map<str, Vec<u64>> = Map.new()
+    for (path, score) in scores.entries() {
+        entries.insert(path.clone(), [score.count, score.last_used])
+    }
+    std.json.encode(HistoryFile { entries })
+}
+
+pub fn record_use(mut scores: Map<str, Score>, path: str, now: u64) {
+    let old = scores.get(path) ?? Score {}
+    scores.insert(path.clone(), Score { count: old.count + 1, last_used: now })
+}
+
+/// Most used first, then most recent, then by name.
+pub fn rank(items: Vec<str>, root: str, scores: Map<str, Score>) -> Vec<str> {
+    let scored: Vec<(Score, str)> = []
+    for item in items {
+        scored.push((scores.get(std.path.join(root, item)) ?? Score {}, item.clone()))
+    }
+    scored.sort_by() { (a: (Score, str), b: (Score, str)) -> Ordering =>
+        if a.0.count != b.0.count {
+            b.0.count.cmp(a.0.count)
+        } else if a.0.last_used != b.0.last_used {
+            b.0.last_used.cmp(a.0.last_used)
+        } else {
+            a.1.cmp(b.1)
+        }
+    }
+    [entry.1.clone() for entry in scored]
+}
+
+priv fn history_path() -> str needs { std.sys.Env } fails { Stop } {
+    let state = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    if state == "" {
+        let .Some(home) = std.sys.Env.var("HOME") else {
+            fail .Say { message: "HOME environment variable not set" }
+        }
+        state = std.path.join(home, ".local/state")
+    }
+    std.path.join(state, "git-where/history.json")
+}
+
+/// A missing or unreadable file is an empty history.
+priv fn load_history(path: str) -> Map<str, Score> needs { std.sys.Fs } {
+    decode_history(std.sys.Fs.read_text(path) ?? "")
+}
+
+/// Losing a score is not worth failing a jump over, so write errors are ignored.
+priv fn save_history(path: str, scores: Map<str, Score>) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "") ?? ()
+    std.sys.write_text(path, encode_history(scores)) ?? ()
+}

@@ -1,0 +1,54 @@
+/// The `{var}` templates behind `where.worktree-path` and `where.worktree-command`.
+namespace git_where
+
+pub struct BadTemplate { message: str }
+
+/// Replaces each `{var}` in `template` with its value. No shell is involved.
+pub fn render_template(template: str, vars: Map<str, str>) -> str fails { BadTemplate } {
+    let out = ""
+    let at: u64 = 0
+    while true {
+        let open = template.find_from("{", at) catch { NotFound { .. } => break }
+        out.push(template[at..open])
+        let close = template.find_from("}", open) catch {
+            NotFound { .. } => fail BadTemplate { message: "unclosed '{' in template: $template" },
+        }
+        let name = template[open + 1..close].clone()
+        let .Some(value) = vars.get_view(name) else {
+            fail BadTemplate { message: "unknown template variable: '$name'" }
+        }
+        out.push(value)
+        at = close + 1
+    }
+    out.push(template[at..template.len()])
+    out
+}
+
+/// A branch name made safe for a directory name: `/` and `\` become `-`.
+pub fn sanitize_branch(branch: str) -> str {
+    branch.replace("/", "-").replace("\\", "-")
+}
+
+/// Collapses `.`, `..` and repeated slashes without touching the file system.
+/// A `..` with nothing left to remove is dropped, as in the Rust version.
+pub fn normalize_path(path: str) -> str {
+    let kept: Vec<str> = []
+    for part in path.split("/") {
+        if part == ".." {
+            let _ = kept.pop() ?? ""
+        } else if part != "" && part != "." {
+            kept.push(part.clone())
+        }
+    }
+    let joined = std.text.join(kept, "/")
+    if path.starts_with("/") { "/$joined" } else { joined }
+}
+
+pub fn worktree_path_vars(repo: str, branch: str) -> Map<str, str> {
+    let vars: Map<str, str> = Map.new()
+    vars.insert("repo_path", repo.clone())
+    vars.insert("repo", std.path.file_name(repo) ?? "")
+    vars.insert("branch", branch.clone())
+    vars.insert("branch_sanitized", sanitize_branch(branch))
+    vars
+}

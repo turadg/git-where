@@ -1,0 +1,83 @@
+/// Narrowing candidates by a query, and asking `fzf` when several are left.
+namespace git_where
+
+/// Whether each `-`-separated part of `query` starts the matching part of `candidate`, so `p-c`
+/// matches `portfolio-contract`.
+pub fn matches_abbreviated(query: str, candidate: str) -> bool {
+    let q = query.split("-")
+    let c = candidate.split("-")
+    if q.len() > c.len() { return false }
+    for i in 0..q.len() {
+        if !c[i].starts_with(q[i]) { return false }
+    }
+    true
+}
+
+/// The `items` whose last path component matches `query`, ignoring case; all of them without one.
+pub fn matching(items: Vec<str>, query: Option<str>) -> Vec<str> {
+    let .Some(q) = query else { return items.clone() }
+    let wanted = std.text.lower(q)
+    [item.clone() for item in items if matches_abbreviated(wanted, std.text.lower(std.path.file_name(item) ?? ""))]
+}
+
+/// Every directory above a tracked file, sorted, without the repo root.
+pub fn derive_directories(files: Vec<str>) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let dirs: Vec<str> = []
+    for file in files {
+        for i in 0..file.len() {
+            if file.byte(i) == '/' && i > 0 {
+                let dir = file[0..i].clone()
+                if seen.insert(dir.clone()) { dirs.push(move dir) }
+            }
+        }
+    }
+    dirs.sort()
+    dirs
+}
+
+priv fn choose(items: Vec<str>, query: Option<str>, header: Option<str>) -> str needs { std.sys.Process } fails { Stop } {
+    if items.len() == 1 { items[0].clone() } else { run_fzf(items, query, header)? }
+}
+
+priv fn run_fzf(items: Vec<str>, query: Option<str>, header: Option<str>) -> str needs { std.sys.Process } fails { Stop } {
+    let cmd = std.sys.command("fzf")
+    cmd.args.push("--tiebreak=index")
+    cmd.args.push("--header-first")
+    if header is .Some(h) { cmd.args.push("--header"); cmd.args.push(h.clone()) }
+    if query is .Some(q) { cmd.args.push("--query"); cmd.args.push(q.clone()) }
+
+    let out = feed(cmd, std.text.join(items, "\n")) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail .Say {
+            message: "fzf is not available in PATH. Please install fzf for interactive selection.",
+        },
+        std.sys.IoError { kind, .. } => fail .Say { message: "Failed to run fzf: ${io_reason(kind)}" },
+    }
+    // Fzf has already said why, or the user pressed Escape.
+    if !succeeded(out) { fail .Quiet }
+    let selected = out.stdout.trim()
+    if selected == "" { fail .Say { message: "No selection made" } }
+    selected
+}
+
+/// Runs `cmd` with `input` on its stdin and returns what it printed. Its stderr is the user's,
+/// because that's where `fzf` draws.
+priv fn feed(cmd: std.sys.Command, input: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+    })?
+    // A choice made before all the input was read closes the pipe. That's still a choice.
+    let written = try child.write_all(std.bytes.of_str(input))
+    if written is .Err(e) {
+        if !(e.kind is .BrokenPipe) {
+            let error = e.clone()
+            std.sys.IoChild.abort(move child)
+            fail error
+        }
+    }
+    std.sys.IoChild.close(move child)?
+}

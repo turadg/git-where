@@ -1,0 +1,98 @@
+/// Help pages, word for word what the Rust version prints.
+namespace git_where
+
+priv const HELP: str = r#"Git extension for navigating repos and worktrees
+
+Usage: git-where [OPTIONS] [COMMAND]
+
+Commands:
+  checkout  Find or create a worktree for a branch across tracked repos
+  path      Find a tracked file and print its absolute path
+  dir       Find a directory containing tracked files and print its absolute path
+  repo      Jump to a tracked repo by name
+  env       Output shell functions for eval (e.g. eval "$(git where env)")
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+      --add-repo [<PATH>]
+          Add a repo to the tracked list (defaults to current repo if no path given)
+
+      --remove-repo [<PATH>]
+          Remove a repo from the tracked list (defaults to current repo if no path given)
+
+      --list-repos
+          List all tracked repos
+
+Getting started:
+  1. Add to your shell config (~/.zshrc, ~/.bashrc, etc.):
+       eval "$(git where env)"
+
+  2. Track repos you work in:
+       git where --add-repo /path/to/repo
+     
+     This defines shell functions: jp, jd, jr, jbr
+
+  3. (Optional) Customize the worktree path template:
+       git config --global where.worktree-path '{repo_path}.worktrees/{branch_sanitized}'
+"#
+
+priv const HELP_CHECKOUT: str = r#"Find or create a worktree for a branch across tracked repos
+
+Usage: git-where checkout [OPTIONS] <BRANCH>
+
+Arguments:
+  <BRANCH>  Branch name (as shown on the GitHub PR page)
+
+Options:
+      --create  Create the worktree if it doesn't already exist
+"#
+
+priv const HELP_PATH: str = r#"Find a tracked file and print its absolute path
+
+Usage: git-where path [QUERY]
+
+Arguments:
+  [QUERY]  Optional search query (matches against filename only)
+"#
+
+priv const HELP_DIR: str = r#"Find a directory containing tracked files and print its absolute path
+
+Usage: git-where dir [QUERY]
+
+Arguments:
+  [QUERY]  Optional search query (matches against directory name only)
+"#
+
+priv const HELP_REPO: str = r#"Jump to a tracked repo by name
+
+Usage: git-where repo [QUERY]
+
+Arguments:
+  [QUERY]  Optional search query (matches against repo directory name)
+"#
+
+priv const HELP_ENV: str = r#"Output shell functions for eval (e.g. eval "$(git where env)")
+
+Usage: git-where env
+"#
+
+priv const HELP_HELP: str = r#"Print this message or the help of the given subcommand(s)
+
+Usage: git-where help [COMMAND]...
+
+Arguments:
+  [COMMAND]...  Print help for the subcommand(s)
+"#
+
+priv const SHELL_FUNCTIONS: str = r#"# Jump to a tracked file's directory
+jp() { local p; p="$(git where path "$1")" || return; cd "$(dirname "$p")"; }
+
+# Jump to a directory in the current repo (no args = repo root)
+jd() { local d; d="$(git where dir "$1")" || return; cd "$d"; }
+
+# Jump to a tracked repo by name
+jr() { local d; d="$(git where repo "$1")" || return; cd "$d"; }
+
+# Jump to (or create) a worktree for a branch
+jbr() { local d; d="$(git where checkout --create "$1")" || return; cd "$d"; }
+"#

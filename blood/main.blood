@@ -1,0 +1,183 @@
+/// git-where: a Git extension for navigating repos and worktrees. See the README for usage.
+///
+/// Only the answer goes to stdout, because the shell functions from `git where env` read it.
+/// Everything else goes to stderr.
+namespace git_where
+
+priv const REPO_KEY: str = "where.repo"
+priv const NO_REPOS: str = "No repos tracked yet. Run `git where help` to get started."
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            run(parse_args(std.os.args())?)?
+            0
+        } catch {
+            BadUsage { message, usage } => {
+                std.sys.Stdio.eprintln("error: $message\n\nUsage: $usage\n\nFor more information, try 'git where help'.")
+                2
+            },
+            Stop.Say { message } => {
+                std.sys.Stdio.eprintln(message)
+                1
+            },
+            Stop.Quiet => 1,
+            std.sys.IoError { .. } => 1,
+        }
+    }
+}
+
+priv fn run(action: Action) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    match action {
+        .AddRepo { path } => add_repo(path)?,
+        .RemoveRepo { path } => remove_repo(path)?,
+        .ListRepos => for repo in tracked_repos()? { print_line(repo)? },
+        .Checkout { branch, create } => print_line(checkout(branch, create)?)?,
+        .Path { query } => {
+            let root = repo_root("")?
+            select_in_repo(root, tracked_files(root)?, query)?
+        },
+        .Dir { query } => {
+            let root = repo_root("")?
+            if query is .None {
+                print_line(root)?
+            } else {
+                select_in_repo(root, derive_directories(tracked_files(root)?), query)?
+            }
+        },
+        .Repo { query } => {
+            let found = matching(tracked_repos()?, query)
+            if found.is_empty() { fail .Say { message: "No tracked repo matches that query." } }
+            print_line(choose(found, query, .Some("Select a repo"))?)?
+        },
+        .Env => std.sys.Stdio.write_out(SHELL_FUNCTIONS)?,
+        .Help { text } => std.sys.Stdio.write_out(text)?,
+        .Nothing => fail .Say { message: "No command given. Run `git where help` for usage." },
+    }
+}
+
+priv fn print_line(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+// ── Tracked repos ────────────────────────────────────────────────────────
+
+priv fn tracked_repos() -> Vec<str> needs { std.sys.Process } fails { Stop } {
+    let repos = config_get_all(REPO_KEY)
+    if repos.is_empty() { fail .Say { message: NO_REPOS } }
+    repos
+}
+
+priv fn add_repo(path: str) needs { std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let repo = repo_root(path)?
+    if config_get_all(REPO_KEY).contains(repo) {
+        std.sys.Stdio.eprintln("Already tracked: $repo")
+        return
+    }
+    let added = run_attached(git_command("", ["config", "--global", "--add", REPO_KEY, repo.clone()]), .Inherit) ?? false
+    if !added { fail .Say { message: "Error: git config --add failed" } }
+    std.sys.Stdio.eprintln("Added: $repo")
+}
+
+priv fn remove_repo(path: str) needs { std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let repo = repo_root(path)?
+    let pattern = "^${regex_escape(repo)}$$"
+    let removed = run_attached(git_command("", ["config", "--global", "--unset", REPO_KEY, pattern.clone()]), .Inherit) ?? false
+    if !removed { fail .Say { message: "Error: '$pattern' not found in $REPO_KEY" } }
+    std.sys.Stdio.eprintln("Removed: $repo")
+}
+
+// ── path and dir ─────────────────────────────────────────────────────────
+
+priv fn select_in_repo(root: str, items: Vec<str>, query: Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    let state = history_path()?
+    let scores = load_history(state)
+    let found = rank(matching(items, query), root, scores)
+    if found.is_empty() { fail .Quiet }
+    let chosen = std.path.join(root, choose(found, query, .None)?)
+    print_line(chosen)?
+    record_use(mut scores, chosen, (std.time.wall_ns() / 1000000000).to_u64())
+    save_history(state, scores)
+}
+
+// ── checkout ─────────────────────────────────────────────────────────────
+
+/// The path of the worktree on `branch`, made first if there is none and `create` is set.
+priv fn checkout(branch: str, create: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let repo = repo_with_branch(branch)?
+    if worktree_for_branch(repo, branch) is .Some(existing) { return existing.clone() }
+
+    let path_template = config_get("where.worktree-path") ?? "{repo_path}/../{repo}.{branch_sanitized}"
+    let path = normalize_path(render_template(path_template, worktree_path_vars(repo, branch)) catch {
+        BadTemplate { message } => fail .Say { message: "Error in worktree-path template: $message" },
+    })
+    if !create {
+        fail .Say {
+            message: "No worktree for '$branch'. To create one, run:\n  git where checkout --create $branch",
+        }
+    }
+    if std.sys.Fs.exists(path) ?? false {
+        fail .Say { message: "Error: $path already exists but is not a worktree for '$branch'" }
+    }
+    let parent = std.path.parent(path) ?? ""
+    if parent != "" {
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { kind, .. } => fail .Say { message: "Error creating $parent: ${io_reason(kind)}" },
+        }
+    }
+    create_worktree(repo, branch, path)?
+    path
+}
+
+/// The tracked repo that has `branch`. Asks when several do, and offers to fetch when none does.
+priv fn repo_with_branch(branch: str) -> str needs { std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let repos = tracked_repos()?
+    let found: Vec<str> = []
+    for repo in repos {
+        if has_branch(repo, branch) { found.push(repo.clone()) }
+    }
+    if found.len() == 1 { return found[0].clone() }
+    if !found.is_empty() {
+        return ask_for_repo(found, "Branch '$branch' found in multiple repos:")?
+    }
+
+    let repo = ask_for_repo(repos, "Branch '$branch' not found. Pick a repo to fetch from:")?
+    std.sys.Stdio.eprintln("Fetching origin/$branch in $repo...")
+    let fetched = run_attached(git_command(repo, ["fetch", "origin", branch.clone()]), .Inherit) ?? false
+    if !fetched || !has_branch(repo, branch) {
+        fail .Say { message: "Error: branch '$branch' does not exist on origin in $repo" }
+    }
+    repo
+}
+
+/// Always asks, even about a single repo, because the answer may lead to a fetch.
+priv fn ask_for_repo(repos: Vec<str>, header: str) -> str needs { std.sys.Process } fails { Stop } {
+    run_fzf(repos, .None, .Some(header.clone())) catch { Stop.Say { .. } | Stop.Quiet => fail .Quiet }
+}
+
+/// Runs the `where.worktree-command` template. It is split into words before the values go in,
+/// so nothing in a branch name or path can add arguments or reach a shell.
+priv fn create_worktree(repo: str, branch: str, path: str) needs { std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let template = config_get("where.worktree-command") ?? "git worktree add {path} {branch}"
+    let vars: Map<str, str> = Map.new()
+    vars.insert("path", path.clone())
+    vars.insert("branch", branch.clone())
+    vars.insert("repo", repo.clone())
+    let words: Vec<str> = []
+    for word in std.text.split_whitespace(template) {
+        words.push(render_template(word, vars) catch {
+            BadTemplate { message } => fail .Say { message: "Error: $message" },
+        })
+    }
+    if words.is_empty() { fail .Say { message: "Error: worktree-command template is empty" } }
+
+    std.sys.Stdio.eprintln("Creating worktree: $path")
+    let cmd = std.sys.command(words[0])
+    for i in 1..words.len() { cmd.args.push(words[i].clone()) }
+    cmd.cwd = repo.clone()
+    // Its stdout is dropped so that ours holds only the path.
+    let ok = run_attached(cmd, .Null) catch {
+        std.sys.IoError { kind, .. } => fail .Say { message: "Error: failed to run '${words[0]}': ${io_reason(kind)}" },
+    }
+    if !ok { fail .Say { message: "Error: command failed: $template" } }
+}
