@@ -14,3 +14,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test
       - run: cargo clippy -- -D warnings
+
+  blood:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Blood
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh | sh -s -- --version 0.0.28
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood check && blood lint && blood test && blood build -o git-where
+        working-directory: blood
+      - name: Compare with the Rust version
+        run: |
+          cargo build --release
+          blood/compare.sh target/release/git-where blood/git-where

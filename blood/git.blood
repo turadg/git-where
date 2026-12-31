@@ -1,0 +1,123 @@
+/// Running `git`, and reading what it prints.
+namespace git_where
+
+/// Why the program ends early with status 1: with a message for stderr, or with nothing to add.
+pub enum Stop { Say { message: str }, Quiet }
+
+priv fn git_command(dir: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command("git")
+    for a in args { cmd.args.push(a.clone()) }
+    // An empty directory means the current one.
+    cmd.cwd = dir.clone()
+    cmd
+}
+
+priv fn succeeded(out: std.sys.Output) -> bool { out.status == std.sys.Exit.Code { code: 0 } }
+
+/// Git's stdout, or `.None` if it couldn't run or exited with an error. Its stderr is dropped.
+priv fn git_stdout(dir: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let out = std.sys.Process.run_status(git_command(dir, args)) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if succeeded(out) { .Some(out.stdout.clone()) } else { .None }
+}
+
+/// Runs `cmd` on the user's terminal, for commands that report progress or ask for credentials.
+priv fn run_attached(cmd: std.sys.Command, stdout: std.sys.Stream) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: stdout.clone(),
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+    })?
+    std.sys.IoChild.wait(move child)? == std.sys.Exit.Code { code: 0 }
+}
+
+priv fn io_reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "No such file or directory (os error 2)",
+        .Denied => "Permission denied (os error 13)",
+        .NotDir => "Not a directory (os error 20)",
+        _ => "$kind",
+    }
+}
+
+/// The root of the repo holding `dir`, or holding the current directory if `dir` is empty.
+priv fn repo_root(dir: str) -> str needs { std.sys.Process } fails { Stop } {
+    let out = std.sys.Process.run_status(git_command(dir, ["rev-parse", "--show-toplevel"])) catch {
+        std.sys.IoError { kind, .. } => fail .Say { message: "Error: Failed to execute git: ${io_reason(kind)}" },
+    }
+    if !succeeded(out) {
+        fail .Say {
+            message: if dir == "" { "Error: Not inside a Git repository" } else { "Error: $dir is not inside a git repository" },
+        }
+    }
+    out.stdout.trim()
+}
+
+priv fn tracked_files(root: str) -> Vec<str> needs { std.sys.Process } fails { Stop } {
+    let .Some(out) = git_stdout(root, ["ls-files"]) else {
+        fail .Say { message: "Error listing tracked files: Failed to list tracked files" }
+    }
+    out.lines()
+}
+
+priv fn config_get(key: str) -> Option<str> needs { std.sys.Process } {
+    let .Some(out) = git_stdout("", ["config", "--global", "--get", key.clone()]) else { return .None }
+    .Some(out.trim())
+}
+
+priv fn config_get_all(key: str) -> Vec<str> needs { std.sys.Process } {
+    let .Some(out) = git_stdout("", ["config", "--global", "--get-all", key.clone()]) else { return [] }
+    [line.clone() for line in out.lines() if line != ""]
+}
+
+priv fn has_branch(repo: str, branch: str) -> bool needs { std.sys.Process } {
+    let .Some(refs) = git_stdout(repo, ["for-each-ref", "--format=%(refname)", "refs/heads/", "refs/remotes/"]) else {
+        return false
+    }
+    refs_contain_branch(refs, branch)
+}
+
+/// Whether `git for-each-ref` output has `branch`, locally or on any remote.
+pub fn refs_contain_branch(refs: str, branch: str) -> bool {
+    for line in refs.lines() {
+        if line.starts_with("refs/heads/") {
+            if line["refs/heads/".len()..line.len()] == branch { return true }
+        } else if line.starts_with("refs/remotes/") {
+            // The first component is the remote's name.
+            let slash = line.find_from("/", "refs/remotes/".len()) ?? line.len()
+            if slash < line.len() && line[slash + 1..line.len()] == branch { return true }
+        }
+    }
+    false
+}
+
+priv fn worktree_for_branch(repo: str, branch: str) -> Option<str> needs { std.sys.Process } {
+    let .Some(out) = git_stdout(repo, ["worktree", "list", "--porcelain"]) else { return .None }
+    parse_worktree_for_branch(out, branch)
+}
+
+/// The path of the worktree on `branch` in `git worktree list --porcelain` output.
+pub fn parse_worktree_for_branch(porcelain: str, branch: str) -> Option<str> {
+    let wanted = "branch refs/heads/$branch"
+    let path: Option<str> = .None
+    for line in porcelain.lines() {
+        if line.starts_with("worktree ") {
+            path = .Some(line["worktree ".len()..line.len()].clone())
+        } else if line == wanted {
+            return path
+        } else if line == "" {
+            path = .None
+        }
+    }
+    .None
+}
+
+/// Escapes a literal for the regex that `git config --unset` matches values with.
+pub fn regex_escape(s: str) -> str {
+    let out = s.replace("\\", "\\\\")
+    for special in [".", "[", "*", "^", "$$"] { out = out.replace(special, "\\$special") }
+    out
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "git_where"
+    version: "0.3.0"
+    entry: "git_where.main"
+    toolchain: "0.0.28"
+}

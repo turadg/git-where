@@ -1,0 +1,172 @@
+namespace git_where
+
+// ── render_template ──────────────────────────────────────────────────────
+
+priv fn vars_of(pairs: Vec<(str, str)>) -> Map<str, str> {
+    let vars: Map<str, str> = Map.new()
+    for pair in pairs { vars.insert(pair.0.clone(), pair.1.clone()) }
+    vars
+}
+
+priv fn template_error(template: str) -> str {
+    render_template(template, vars_of([("a", "1")])) catch { BadTemplate { message } => message }
+}
+
+test "render_template substitutes variables" {
+    assert render_template("hello {name}!", vars_of([("name", "world")]))? == "hello world!"
+    assert render_template("{a}+{b}", vars_of([("a", "1"), ("b", "2")]))? == "1+2"
+    assert render_template("{x}{y}", vars_of([("x", "a"), ("y", "b")]))? == "ab"
+    assert render_template("plain text", vars_of([]))? == "plain text"
+}
+
+test "render_template does not expand a value again" {
+    assert render_template("{x}", vars_of([("x", "{y}"), ("y", "no")]))? == "{y}"
+}
+
+test "render_template refuses unclosed braces and unknown variables" {
+    assert template_error("bad {template") == "unclosed '{' in template: bad {template"
+    assert template_error("{a}{missing}") == "unknown template variable: 'missing'"
+}
+
+test "the default worktree path is a sibling of the repo" {
+    let vars = worktree_path_vars("/home/user/code/myrepo", "feat/login")
+    let path = render_template("{repo_path}/../{repo}.{branch_sanitized}", vars)?
+    assert path == "/home/user/code/myrepo/../myrepo.feat-login"
+    assert normalize_path(path) == "/home/user/code/myrepo.feat-login"
+}
+
+// ── normalize_path and sanitize_branch ───────────────────────────────────
+
+test "normalize_path collapses dots, parents and slashes" {
+    assert normalize_path("/a/b/../c") == "/a/c"
+    assert normalize_path("/a/./b") == "/a/b"
+    assert normalize_path("/a/b/c/../../d") == "/a/d"
+    assert normalize_path("//a//b/") == "/a/b"
+    assert normalize_path("/../a") == "/a"
+    assert normalize_path("../a") == "a"
+}
+
+test "sanitize_branch replaces both kinds of slash" {
+    assert sanitize_branch("feat/scope/thing") == "feat-scope-thing"
+    assert sanitize_branch("feat\\login") == "feat-login"
+    assert sanitize_branch("main") == "main"
+}
+
+// ── regex_escape ─────────────────────────────────────────────────────────
+
+test "regex_escape escapes only special characters" {
+    assert regex_escape("/home/user/code") == "/home/user/code"
+    assert regex_escape("/home/user/my.project") == "/home/user/my\\.project"
+    assert regex_escape(".[\\*^$$") == "\\.\\[\\\\\\*\\^\\$$"
+}
+
+// ── derive_directories ───────────────────────────────────────────────────
+
+test "derive_directories lists each parent once, sorted, without the root" {
+    assert derive_directories(["src/main.rs", "src/lib.rs"]) == ["src"]
+    assert derive_directories(["z/f", "a/b/c.rs", "src/sub/baz.rs", "src/foo.rs"]) == ["a", "a/b", "src", "src/sub", "z"]
+    assert derive_directories(["top.rs"]).is_empty()
+}
+
+// ── History ──────────────────────────────────────────────────────────────
+
+test "history reads and writes the Rust version's format" {
+    let text = r#"{"entries":{"/some/path":[3,1700000000]}}"#
+    let scores = decode_history(text)
+    assert scores.get("/some/path")? == Score { count: 3, last_used: 1700000000 }
+    assert encode_history(scores) == text
+}
+
+test "a damaged history is an empty one" {
+    for text in ["", "{", "[]", "{}", r#"{"entries":{"/p":[1]}}"#, r#"{"entries":{"/p":[1,2,3]}}"#, r#"{"entries":{"/p":[-1,2]}}"#] {
+        assert decode_history(text).len() == 0
+    }
+}
+
+test "record_use counts and keeps the latest time" {
+    let scores: Map<str, Score> = Map.new()
+    record_use(mut scores, "/p", 10)
+    record_use(mut scores, "/p", 20)
+    assert scores.get("/p")? == Score { count: 2, last_used: 20 }
+}
+
+test "rank puts count first, then recency, then name" {
+    let scores: Map<str, Score> = Map.new()
+    scores.insert("/r/old", Score { count: 2, last_used: 1 })
+    scores.insert("/r/new", Score { count: 2, last_used: 9 })
+    scores.insert("/r/once", Score { count: 1, last_used: 99 })
+    assert rank(["b", "a", "once", "old", "new"], "/r", scores) == ["new", "old", "once", "a", "b"]
+}
+
+// ── Matching ─────────────────────────────────────────────────────────────
+
+test "matches_abbreviated compares hyphenated parts by prefix" {
+    assert matches_abbreviated("port", "portfolio-contract")
+    assert matches_abbreviated("p-c", "portfolio-contract")
+    assert matches_abbreviated("portfolio-contract", "portfolio-contract")
+    assert matches_abbreviated("", "portfolio-contract")
+    assert !matches_abbreviated("x-c", "portfolio-contract")
+    assert !matches_abbreviated("p-c-x", "portfolio-contract")
+}
+
+test "matching looks at the last component and ignores case" {
+    assert matching(["src/Main.rs", "main/other.rs"], .Some("MAIN")) == ["src/Main.rs"]
+    assert matching(["a", "b"], .None) == ["a", "b"]
+}
+
+// ── Reading git's output ─────────────────────────────────────────────────
+
+test "refs_contain_branch finds local and remote branches" {
+    let local = "refs/heads/main\nrefs/heads/feat/login\n"
+    assert refs_contain_branch(local, "main")
+    assert refs_contain_branch(local, "feat/login")
+    assert !refs_contain_branch(local, "login")
+    assert !refs_contain_branch(local, "develop")
+    let remote = "refs/remotes/origin/main\nrefs/remotes/upstream/feat/login\n"
+    assert refs_contain_branch(remote, "main")
+    assert refs_contain_branch(remote, "feat/login")
+    assert !refs_contain_branch(remote, "origin/main")
+    assert !refs_contain_branch("", "main")
+}
+
+test "parse_worktree_for_branch finds the worktree on a branch" {
+    let porcelain = "worktree /code/myrepo\nHEAD abc123\nbranch refs/heads/main\n\nworktree /code/my repo.feat\nHEAD def456\nbranch refs/heads/feat/login\n\nworktree /tmp/detached\nHEAD def456\ndetached\n\n"
+    assert parse_worktree_for_branch(porcelain, "main") == Option.Some("/code/myrepo")
+    assert parse_worktree_for_branch(porcelain, "feat/login") == Option.Some("/code/my repo.feat")
+    assert parse_worktree_for_branch(porcelain, "develop") is .None
+    assert parse_worktree_for_branch(porcelain, "detached") is .None
+    assert parse_worktree_for_branch("", "main") is .None
+}
+
+// ── Command line ─────────────────────────────────────────────────────────
+
+priv fn usage_error(args: Vec<str>) -> str {
+    try { let _ = parse_args(args)?; "ok" } catch { BadUsage { message, .. } => message }
+}
+
+test "parse_args reads subcommands" {
+    assert parse_args([])? == Action.Nothing
+    assert parse_args(["env"])? == Action.Env
+    assert parse_args(["path"])? == Action.Path { query: .None }
+    assert parse_args(["path", ""])? == Action.Path { query: .Some("") }
+    assert parse_args(["dir", "src"])? == Action.Dir { query: .Some("src") }
+    assert parse_args(["repo", "--", "-x"])? == Action.Repo { query: .Some("-x") }
+    assert parse_args(["checkout", "--create", "b"])? == Action.Checkout { branch: "b", create: true }
+    assert parse_args(["checkout", "b"])? == Action.Checkout { branch: "b", create: false }
+}
+
+test "repo flags take an optional path" {
+    assert parse_args(["--add-repo"])? == Action.AddRepo { path: "" }
+    assert parse_args(["--add-repo", "/r"])? == Action.AddRepo { path: "/r" }
+    assert parse_args(["--remove-repo=/r"])? == Action.RemoveRepo { path: "/r" }
+    assert parse_args(["--add-repo", "--list-repos"])? == Action.AddRepo { path: "" }
+    assert parse_args(["--list-repos", "env"])? == Action.ListRepos
+}
+
+test "parse_args refuses what it doesn't know" {
+    assert usage_error(["--help"]) == "unexpected argument '--help' found"
+    assert usage_error(["bogus"]) == "unrecognized subcommand 'bogus'"
+    assert usage_error(["path", "a", "b"]) == "unexpected argument 'b' found"
+    assert usage_error(["checkout"]).starts_with("the following required arguments were not provided")
+    assert usage_error(["--list-repos", "--list-repos"]) == "the argument '--list-repos' cannot be used multiple times"
+}
